@@ -15,6 +15,7 @@ certificate and private key have been compromised.
 
 import argparse
 import datetime
+import re
 from pathlib import Path
 from typing import List, Optional, Tuple, Union, cast
 
@@ -61,6 +62,21 @@ AllowedSignatureAlgorithms = Union[
     hashes.SHA3_512,
 ]
 
+# Extended Key Usage (2.5.29.37).
+#
+# ``-application-policies`` builds the Microsoft application policies
+# extension (1.3.6.1.4.1.311.21.10), which is not the standard EKU. A domain
+# controller refuses a forged leaf without an EKU for PKINIT with
+# KDC_ERROR_CLIENT_NOT_TRUSTED even when the issuing CA is in NTAuth.
+#
+# Default for a user certificate: Client Authentication plus Smart Card Logon.
+DEFAULT_USER_EKU = [
+    "1.3.6.1.5.5.7.3.2",  # Client Authentication
+    "1.3.6.1.4.1.311.20.2.2",  # Smart Card Logon
+]
+
+OID_PATTERN = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
+
 
 class Forge:
     """
@@ -81,6 +97,8 @@ class Forge:
         subject: Optional[str] = None,
         template: Optional[str] = None,
         application_policies: Optional[List[str]] = None,
+        eku: Optional[List[str]] = None,
+        no_eku_default: bool = False,
         smime: Optional[str] = None,
         issuer: Optional[str] = None,
         crl: Optional[str] = None,
@@ -103,6 +121,8 @@ class Forge:
             subject: Subject name (in DN format) for the certificate
             template: Path to an existing certificate to use as a template
             application_policies: List of application policy OIDs
+            eku: List of Extended Key Usage OIDs or names
+            no_eku_default: Suppress the default user EKU pair
             smime: SMIME capability identifier
             issuer: Issuer name (in DN format) for the certificate
             crl: URI for the CRL distribution point
@@ -134,7 +154,96 @@ class Forge:
             OID_TO_STR_NAME_MAP.get(policy.lower(), policy)
             for policy in (application_policies or [])
         ]
+        # Normalise the EKU list the same way the application policies are
+        # normalised, and validate every entry as an OID.
+        self.eku = [self.normalise_eku(value) for value in (eku or [])]
+        self.no_eku_default = no_eku_default
         self.smime = smime
+
+    @staticmethod
+    def normalise_eku(value: str) -> str:
+        """
+        Resolve an EKU name ("Client Authentication") or OID to a dotted OID.
+
+        Args:
+            value: OID or a name present in ``OID_TO_STR_NAME_MAP``
+
+        Returns:
+            The dotted OID string
+
+        Raises:
+            ValueError: If the value is neither a known name nor a valid OID
+        """
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Extended Key Usage must be a non-empty OID")
+
+        candidate = value.strip()
+        mapped = OID_TO_STR_NAME_MAP.get(candidate.lower())
+        if mapped is not None:
+            return mapped
+
+        if not OID_PATTERN.match(candidate):
+            raise ValueError(
+                f"Invalid Extended Key Usage {value!r}: expected an OID "
+                "(for example 1.3.6.1.5.5.7.3.2) or a known name "
+                "(for example 'Client Authentication')"
+            )
+        return candidate
+
+    def resolve_extended_key_usage(
+        self, template_cert: Optional[x509.Certificate] = None
+    ) -> Optional[List[str]]:
+        """
+        Decide which EKU list the forged certificate carries.
+
+        Precedence:
+        1. An explicit ``-eku`` list always wins, in the order given.
+        2. A template certificate that already carries an EKU is copied
+           verbatim, so a forged leaf inherits the template's usages.
+        3. Otherwise, a user certificate (``-upn`` present) receives the
+           default pair: Client Authentication and Smart Card Logon.
+        4. Otherwise no EKU is emitted, which is the previous behaviour.
+
+        Args:
+            template_cert: Template certificate, when building from ``-template``
+
+        Returns:
+            A list of OIDs, or None when the template's own extension should be
+            copied through untouched
+        """
+        if self.eku:
+            return list(self.eku)
+
+        if template_cert is not None:
+            try:
+                template_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
+                return None
+            except x509.ExtensionNotFound:
+                pass
+
+        if self.alt_upn and not self.no_eku_default:
+            return list(DEFAULT_USER_EKU)
+
+        return []
+
+    def create_eku_extension(
+        self, template_cert: Optional[x509.Certificate] = None
+    ) -> Optional[x509.ExtendedKeyUsage]:
+        """
+        Create the Extended Key Usage extension for the certificate.
+
+        Args:
+            template_cert: Template certificate, when building from ``-template``
+
+        Returns:
+            ExtendedKeyUsage extension, or None when it should be copied from
+            the template or omitted
+        """
+        oids = self.resolve_extended_key_usage(template_cert)
+        if not oids:
+            return None
+
+        return x509.ExtendedKeyUsage([x509.ObjectIdentifier(oid) for oid in oids])
 
     def get_serial_number(self) -> int:
         """
@@ -428,9 +537,15 @@ class Forge:
         skip_extensions = [
             x509.AuthorityKeyIdentifier.oid,
             x509.SubjectAlternativeName.oid,
-            x509.ExtendedKeyUsage.oid,
             NTDS_CA_SECURITY_EXT,
         ]
+
+        # The EKU is either explicit, taken from the template's own extension,
+        # or the default pair for a user certificate.
+        eku_extension = self.create_eku_extension(template_cert)
+        if eku_extension is not None:
+            skip_extensions.append(x509.ExtendedKeyUsage.oid)
+            cert_builder = cert_builder.add_extension(eku_extension, False)
 
         # Add CRL distribution point if specified
         crl_extension = self.get_crl()
@@ -578,6 +693,11 @@ class Forge:
             cert_builder = cert_builder.add_extension(
                 application_policies_extension, False
             )
+
+        # Add Extended Key Usage
+        eku_extension = self.create_eku_extension()
+        if eku_extension is not None:
+            cert_builder = cert_builder.add_extension(eku_extension, False)
 
         # Add subject alternative names
         sans = self.create_subject_alternative_names()

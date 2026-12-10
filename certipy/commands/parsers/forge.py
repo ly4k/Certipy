@@ -130,6 +130,21 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> Tuple[str, Callable
         help="Specify application policies for the certificate request using OIDs (e.g., '1.3.6.1.4.1.311.10.3.4' or 'Client Authentication')",
     )
     cert_group.add_argument(
+        "-eku",
+        action="append",
+        metavar="OID",
+        help=(
+            "Extended Key Usage OID or name to emit in the leaf (repeatable). "
+            "Defaults to Client Authentication and Smart Card Logon for a user "
+            "certificate; a template with an EKU is copied verbatim"
+        ),
+    )
+    cert_group.add_argument(
+        "-no-eku-default",
+        action="store_true",
+        help="Do not add the default user EKU pair to a forged certificate",
+    )
+    cert_group.add_argument(
         "-smime",
         action="store",
         metavar="encryption algorithm",
