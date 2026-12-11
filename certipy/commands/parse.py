@@ -435,22 +435,22 @@ class ParseReg(Parse):
                 # Process each line
                 for line in lines:
                     try:
-                        # Start of a new template
-                        if line.startswith(registry_key_prefix):
+                        if line.startswith("[") and line.endswith("]"):
                             if template is not None:
                                 templates.append(template)
+                                template = None
 
-                            # Initialize new template with name from registry key
-                            template = RegEntry()
-                            parts = line[1:-1].split("\\")
-                            template_name = parts[-1]
-                            template.set("cn", template_name)
-                            template.set("name", template_name)
-                            template.set("objectGUID", template_name)
+                            if line.startswith(registry_key_prefix):
+                                template_name = line[len(registry_key_prefix) : -1]
+                                if template_name and "\\" not in template_name:
+                                    template = RegEntry()
+                                    template.set("cn", template_name)
+                                    template.set("name", template_name)
+                                    template.set("objectGUID", template_name)
                             continue
 
                         # Process registry values
-                        if line.startswith('"'):
+                        if template is not None and line.startswith('"'):
                             line = line.strip()
                             key_value = line.split("=", 1)
                             if len(key_value) < 2:
@@ -484,9 +484,7 @@ class ParseReg(Parse):
                             if name in self.mappings:
                                 name = self.mappings[name]
 
-                            # Set the attribute in the template
-                            if template is not None:
-                                template.set(name, data)
+                            template.set(name, data)
                     except Exception as e:
                         logging.debug(f"Error parsing line: {e}")
                         continue
