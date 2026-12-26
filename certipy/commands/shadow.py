@@ -708,7 +708,8 @@ def binary_data_from_dn_with_binary(dn_with_binary: Union[str, bytes]) -> bytes:
         dn_with_binary = dn_with_binary.decode()
 
     # DNWithBinary format is "B:<length>:<hex_data>:<dn>"
-    parts = dn_with_binary.split(":")
+    # Cap the split at 3: the DN is the final field and may itself contain colons.
+    parts = dn_with_binary.split(":", 3)
     if len(parts) != 4:
         raise ValueError(
             f"Invalid DNWithBinary format: expected 4 parts but got {len(parts)}"
